@@ -27,8 +27,18 @@ export const podMoodPresetAromaDefuserContainerTypeSchema = z.enum(
   AromaDefuserContainerType.enumValues
 );
 
+// Keys are session minutes ("3", "6", ...), values are music IDs.
+export const podMoodPresetDefaultMusicByMinuteSchema = z.record(
+  z
+    .string()
+    .regex(/^[1-9]\d*$/, "Minute must be a positive whole number")
+    .refine((minute) => Number(minute) <= 1440, "Minute must be at most 1440"),
+  z.string().trim().min(1)
+);
+
 export const podMoodPresetSchema = createDbSelectSchema(podMoodPresets).extend({
   rgb: podMoodPresetRgbSchema,
+  defaultMusicByMinute: podMoodPresetDefaultMusicByMinuteSchema,
   color: podMoodPresetColorSchema,
   enabledPodTypes: podMoodPresetEnabledPodTypesSchema,
   aromaDefuserContainerType: podMoodPresetAromaDefuserContainerTypeSchema,
@@ -53,6 +63,7 @@ const podMoodPresetCreateUpdateShape = {
   aromaDefuserContainerType: podMoodPresetAromaDefuserContainerTypeSchema.default("SETTLE"),
   playlistIds: z.array(z.string().trim().min(1)).default([]),
   defaultMusic: z.string().trim().min(1),
+  defaultMusicByMinute: podMoodPresetDefaultMusicByMinuteSchema.default({}),
 };
 
 export const podMoodPresetCreateSchema = createDbInsertSchema(podMoodPresets, {
@@ -89,7 +100,10 @@ export const podMoodPresetUpdateSchema = createDbUpdateSchema(podMoodPresets, {
   aromaDefuserContainerType: podMoodPresetAromaDefuserContainerTypeSchema.optional(),
   playlistIds: z.array(z.string().trim().min(1)).optional(),
   defaultMusic: z.string().trim().min(1).optional(),
+  defaultMusicByMinute: podMoodPresetDefaultMusicByMinuteSchema.optional(),
 });
+
+export const podSessionDurationsResponseSchema = z.array(z.number().int().positive());
 
 export const podMoodPresetListSortFields = [
   "id",

@@ -16,6 +16,7 @@ import {
   podMoodPresetListResponseSchema,
   podMoodPresetSchema,
   podMoodPresetUpdateSchema,
+  podSessionDurationsResponseSchema,
 } from "./schema";
 
 const tags = ["Records / Mood Presets"];
@@ -46,6 +47,21 @@ export const list = createOpenApiRoute({
     200: createApiSuccessResponse(
       podMoodPresetListResponseSchema,
       "Mood presets fetched successfully"
+    ),
+  },
+});
+
+export const sessionDurations = createOpenApiRoute({
+  method: "get",
+  path: "/session-durations",
+  operationId: "podMoodPresetSessionDurations",
+  tags,
+  middleware: [recordMethodsRateLimit],
+  summary: "List distinct session durations (minutes) offered by active pods",
+  responses: {
+    200: createApiSuccessResponse(
+      podSessionDurationsResponseSchema,
+      "Session durations fetched successfully"
     ),
   },
 });

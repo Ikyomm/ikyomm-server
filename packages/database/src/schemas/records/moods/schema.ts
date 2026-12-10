@@ -34,6 +34,10 @@ export const podMoodPresets = pgTable(
       .default("SETTLE"),
     playlistIds: jsonb("playlist_ids").$type<string[]>().notNull().default([]),
     defaultMusic: text("default_music").notNull(),
+    defaultMusicByMinute: jsonb("default_music_by_minute")
+      .$type<Record<string, string>>()
+      .notNull()
+      .default({}),
     metadata: text("metadata"),
     ...referenceColumns(() => user.id),
   },

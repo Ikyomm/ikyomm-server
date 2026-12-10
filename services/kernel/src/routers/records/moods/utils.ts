@@ -1,5 +1,5 @@
-import { db, podMoodPresets } from "@ikyomm/database";
-import { and, eq, ne } from "drizzle-orm";
+import { db, podMoodPresets, pods } from "@ikyomm/database";
+import { and, eq, ne, sql } from "drizzle-orm";
 
 type IncludeDeletedOptions = {
   includeDeleted?: boolean;
@@ -25,4 +25,18 @@ export async function findPodMoodPresetByTitle(title: string, excludeId?: string
       excludeId ? ne(podMoodPresets.id, excludeId) : undefined
     ),
   });
+}
+
+export async function listPodSessionDurations() {
+  // Tolerates null / non-array rate_config and non-numeric minutes.
+  const result = await db.execute<{ minute: number }>(sql`
+    SELECT DISTINCT (slab->>'minute')::int AS minute
+    FROM ${pods},
+      jsonb_array_elements(
+        CASE WHEN jsonb_typeof(${pods.rateConfig}) = 'array' THEN ${pods.rateConfig} ELSE '[]'::jsonb END
+      ) AS slab
+    WHERE ${pods.isDeleted} = false AND slab->>'minute' ~ '^[1-9][0-9]*$'
+    ORDER BY minute
+  `);
+  return result.rows.map((row) => row.minute);
 }

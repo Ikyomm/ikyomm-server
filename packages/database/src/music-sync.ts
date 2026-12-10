@@ -240,6 +240,17 @@ async function syncMusicLibrary(): Promise<void> {
   const moodPresetUpdates = buildMoodPresetUpdates(playlists);
 
   await db.transaction(async (client) => {
+    // Music IDs are regenerated below; remember old ID -> fileUrl to remap per-minute defaults.
+    const oldMusics = await client.select({ id: musics.id, fileUrl: musics.fileUrl }).from(musics);
+    const fileUrlByOldMusicId = new Map(oldMusics.map((music) => [music.id, music.fileUrl]));
+    const moodsWithMinuteDefaults = await client
+      .select({
+        id: podMoodPresets.id,
+        title: podMoodPresets.title,
+        defaultMusicByMinute: podMoodPresets.defaultMusicByMinute,
+      })
+      .from(podMoodPresets);
+
     await client.delete(musics);
     await client.delete(musicPlaylists);
 
@@ -254,6 +265,34 @@ async function syncMusicLibrary(): Promise<void> {
           defaultMusic: moodPreset.defaultMusic,
         })
         .where(eq(podMoodPresets.title, moodPreset.title));
+    }
+
+    const newMusicIdByFileUrl = new Map(
+      playlists.flatMap((playlist) => playlist.files.map((file) => [file.fileUrl, file.id]))
+    );
+    for (const mood of moodsWithMinuteDefaults) {
+      const entries = Object.entries(mood.defaultMusicByMinute);
+      if (entries.length === 0) {
+        continue;
+      }
+
+      const remapped: Record<string, string> = {};
+      for (const [minute, oldMusicId] of entries) {
+        const fileUrl = fileUrlByOldMusicId.get(oldMusicId);
+        const newMusicId = fileUrl ? newMusicIdByFileUrl.get(fileUrl) : undefined;
+        if (newMusicId) {
+          remapped[minute] = newMusicId;
+        } else {
+          console.warn(
+            `Dropped default music for mood "${mood.title}" minute ${minute}: music ${oldMusicId} has no match after sync.`
+          );
+        }
+      }
+
+      await client
+        .update(podMoodPresets)
+        .set({ defaultMusicByMinute: remapped })
+        .where(eq(podMoodPresets.id, mood.id));
     }
   });
 

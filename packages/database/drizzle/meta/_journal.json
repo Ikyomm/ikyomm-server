@@ -372,6 +372,13 @@
       "when": 1786041580545,
       "tag": "0052_strange_mandroid",
       "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1796926019537,
+      "tag": "0053_modern_skin",
+      "breakpoints": true
     }
   ]
 }
