@@ -1,48 +1,78 @@
-import { existsSync, readFileSync } from "node:fs";
+/**
+ * IKYOMM database migration runner.
+ *
+ *   tsx src/migration.ts status   -> show applied / pending / destructive migrations (changes nothing)
+ *   tsx src/migration.ts apply    -> apply every pending migration
+ *
+ * Safety rules (why this file exists):
+ *  - DATABASE_URL comes ONLY from the environment. There is no fallback to env/.env files, so a
+ *    laptop cannot pick up the production URL by accident.
+ *  - Any database that is not local (localhost / 127.0.0.1 / ::1) is refused unless
+ *    IKYOMM_ALLOW_REMOTE_MIGRATE=1 is set. Only the production pipeline's migrator sets it.
+ *  - "Pending" means: listed in drizzle/meta/_journal.json and its hash is not recorded in
+ *    drizzle.__drizzle_migrations. Nothing is skipped because of timestamps.
+ *  - Each migration runs in its own transaction. ANY error rolls that migration back and stops
+ *    the run with a non-zero exit code. No error is ever ignored.
+ *  - A Postgres advisory lock guarantees two runs can never overlap.
+ *
+ * Exit codes: 0 ok, 1 failure, 2 refused (configuration/safety), 3 lock not acquired.
+ * `status --json` prints one JSON object (used by the deploy pipeline).
+ */
+import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ConnectionOptions } from "node:tls";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { Client } from "pg";
 
-type Migration = ReturnType<typeof readMigrationFiles>[number];
-
-type DbMigration = {
-  id: number;
-  hash: string;
-  created_at: string | number | null;
-};
-
-type PgError = Error & {
-  code?: string;
-};
-
 const MIGRATIONS_SCHEMA = "drizzle";
 const MIGRATIONS_TABLE = "__drizzle_migrations";
+const LOCK_KEY = 7_311_420_051; // arbitrary constant: "ikyomm migrations" advisory lock id
+const LOCK_WAIT_MS = 120_000;
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
-function loadDatabaseUrl(): string | undefined {
-  if (process.env.DATABASE_URL) {
-    return process.env.DATABASE_URL;
+/** Statements that can destroy or rewrite existing data. Any match pauses the pipeline for approval. */
+const DESTRUCTIVE_PATTERNS: Array<[RegExp, string]> = [
+  // DROP INDEX / DROP CONSTRAINT are not listed: they remove no data and drizzle uses them
+  // routinely to re-create foreign keys and indexes.
+  [/\bDROP\s+(TABLE|SCHEMA|COLUMN|VIEW|MATERIALIZED\s+VIEW|TYPE)\b/i, "DROP"],
+  [/\bTRUNCATE\b/i, "TRUNCATE"],
+  [/\bDELETE\s+FROM\b/i, "DELETE"],
+  [/\bUPDATE\s+["\w.]+\s+SET\b/i, "UPDATE (data rewrite)"],
+  [/\bRENAME\s+(COLUMN|TO)\b/i, "RENAME"],
+  [/\bALTER\s+COLUMN\s+["\w]+\s+(SET\s+DATA\s+)?TYPE\b/i, "ALTER COLUMN TYPE"],
+  [/\bALTER\s+COLUMN\s+["\w]+\s+SET\s+NOT\s+NULL\b/i, "SET NOT NULL"],
+];
+
+type Migration = ReturnType<typeof readMigrationFiles>[number];
+type JournalEntry = { idx: number; when: number; tag: string };
+type Planned = { tag: string; hash: string; migration: Migration; destructive: string[] };
+
+class RefusedError extends Error {}
+
+function fail(message: string): never {
+  throw new RefusedError(message);
+}
+
+function getDatabaseUrl(): string {
+  const url = process.env.DATABASE_URL;
+  if (!url) {
+    fail("DATABASE_URL is not set. It must come from the environment (no env-file fallback).");
   }
-
-  const envPath = resolve(process.cwd(), "../../env/.env");
-  if (!existsSync(envPath)) {
-    return undefined;
+  let host: string;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    fail("DATABASE_URL is not a valid URL.");
   }
-
-  const lines = readFileSync(envPath, "utf8").split("\n");
-  for (const line of lines) {
-    const trimmedLine = line.trim();
-    if (!trimmedLine || trimmedLine.startsWith("#")) {
-      continue;
-    }
-    const [key, ...valueParts] = trimmedLine.split("=");
-    if (key === "DATABASE_URL") {
-      return valueParts.join("=").trim();
-    }
+  if (!LOCAL_HOSTS.has(host) && process.env.IKYOMM_ALLOW_REMOTE_MIGRATE !== "1") {
+    fail(
+      `Refusing to migrate non-local database host "${host}". ` +
+        "Production migrations run only through the deploy pipeline. " +
+        "(Set IKYOMM_ALLOW_REMOTE_MIGRATE=1 only if you really mean it.)"
+    );
   }
-
-  return undefined;
+  return url;
 }
 
 function buildSslOptions(url: string): ConnectionOptions | undefined {
@@ -51,45 +81,35 @@ function buildSslOptions(url: string): ConnectionOptions | undefined {
   if (sslMode === "disable") {
     return undefined;
   }
-
-  const host = parsedUrl.hostname;
-  const isLocal = host === "localhost" || host === "127.0.0.1";
-  if (isLocal && !sslMode) {
+  if (LOCAL_HOSTS.has(parsedUrl.hostname) && !sslMode) {
     return undefined;
   }
-
-  const ciphers = [
-    "TLS_AES_128_GCM_SHA256",
-    "TLS_AES_256_GCM_SHA384",
-    "TLS_CHACHA20_POLY1305_SHA256",
-    "ECDHE-RSA-AES128-GCM-SHA256",
-    "ECDHE-RSA-CHACHA20-POLY1305",
-    "ECDHE-RSA-AES256-GCM-SHA384",
-  ].join(":");
-
-  return {
-    minVersion: "TLSv1.2",
-    ciphers,
-    rejectUnauthorized: sslMode === "verify-full",
-  };
+  return { minVersion: "TLSv1.2", rejectUnauthorized: sslMode === "verify-full" };
 }
 
 function getMigrationsFolder(): string {
-  const currentDir = dirname(fileURLToPath(import.meta.url));
-  return resolve(currentDir, "../drizzle");
+  return resolve(dirname(fileURLToPath(import.meta.url)), "../drizzle");
 }
 
-function getCreatedTables(migration: Migration): string[] {
-  const tables = new Set<string>();
+function readJournal(folder: string): JournalEntry[] {
+  const journal = JSON.parse(readFileSync(resolve(folder, "meta/_journal.json"), "utf8")) as {
+    entries: JournalEntry[];
+  };
+  return journal.entries;
+}
 
-  for (const statement of migration.sql) {
-    const match = statement.match(/CREATE TABLE "([^"]+)"/);
-    if (match) {
-      tables.add(match[1]);
+function findDestructive(sql: string[]): string[] {
+  const found = new Set<string>();
+  for (const statement of sql) {
+    // ignore SQL comments so a comment mentioning DROP does not trigger the check
+    const code = statement.replace(/--[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const [pattern, label] of DESTRUCTIVE_PATTERNS) {
+      if (pattern.test(code)) {
+        found.add(label);
+      }
     }
   }
-
-  return [...tables];
+  return [...found];
 }
 
 async function ensureMigrationsTable(client: Client): Promise<void> {
@@ -103,150 +123,76 @@ async function ensureMigrationsTable(client: Client): Promise<void> {
   `);
 }
 
-async function getLastMigration(client: Client): Promise<DbMigration | null> {
-  const result = await client.query<DbMigration>(
-    `
-      SELECT id, hash, created_at
-      FROM "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}"
-      ORDER BY created_at DESC
-      LIMIT 1
-    `
-  );
-
-  return result.rows[0] ?? null;
-}
-
-async function getAppliedMigrationHashes(client: Client): Promise<Set<string>> {
+async function getAppliedHashes(client: Client): Promise<Set<string>> {
   const result = await client.query<{ hash: string }>(
-    `
-      SELECT hash
-      FROM "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}"
-    `
+    `SELECT hash FROM "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}"`
   );
-
   return new Set(result.rows.map((row) => row.hash));
 }
 
-async function getExistingTables(client: Client): Promise<Set<string>> {
-  const result = await client.query<{ tablename: string }>(
-    `
-      SELECT tablename
-      FROM pg_tables
-      WHERE schemaname = 'public'
-    `
+async function migrationsTableExists(client: Client): Promise<boolean> {
+  const result = await client.query<{ exists: boolean }>(
+    "SELECT to_regclass($1) IS NOT NULL AS exists",
+    [`"${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}"`]
   );
-
-  return new Set(result.rows.map((row) => row.tablename));
+  return result.rows[0]?.exists ?? false;
 }
 
-async function recordMigration(client: Client, migration: Migration): Promise<void> {
-  await client.query(
-    `
-      INSERT INTO "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}" ("hash", "created_at")
-      SELECT $1, $2
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}"
-        WHERE "hash" = $1
-      )
-    `,
-    [migration.hash, migration.folderMillis]
-  );
-}
-
-async function maybeBaselineFirstMigration(
-  client: Client,
-  migrations: Migration[],
-  lastMigration: DbMigration | null,
-  appliedMigrationHashes: Set<string>
-): Promise<DbMigration | null> {
-  if (lastMigration || migrations.length === 0) {
-    return lastMigration;
+function plan(applied: Set<string>): { pending: Planned[]; total: number } {
+  const folder = getMigrationsFolder();
+  const migrations = readMigrationFiles({ migrationsFolder: folder });
+  const journal = readJournal(folder);
+  if (journal.length !== migrations.length) {
+    fail(`Journal has ${journal.length} entries but ${migrations.length} migrations were read.`);
   }
-
-  const firstMigration = migrations[0];
-  if (appliedMigrationHashes.has(firstMigration.hash)) {
-    return {
-      id: 0,
-      hash: firstMigration.hash,
-      created_at: firstMigration.folderMillis,
-    };
-  }
-
-  const createdTables = getCreatedTables(firstMigration);
-  if (createdTables.length === 0) {
-    return lastMigration;
-  }
-
-  const existingTables = await getExistingTables(client);
-  const existingCreatedTables = createdTables.filter((table) => existingTables.has(table));
-
-  if (existingCreatedTables.length === 0) {
-    return lastMigration;
-  }
-
-  await recordMigration(client, firstMigration);
-  console.log(
-    `Baselined migration ${firstMigration.hash.slice(0, 12)} because existing schema objects were detected: ${existingCreatedTables.join(", ")}.`
-  );
-
-  return {
-    id: 0,
-    hash: firstMigration.hash,
-    created_at: firstMigration.folderMillis,
-  };
-}
-
-function isIgnorableDuplicateError(error: unknown): boolean {
-  const pgError = error as PgError;
-  return (
-    pgError.code === "42P07" ||
-    pgError.code === "42710" ||
-    pgError.code === "42701" ||
-    pgError.code === "42704" ||
-    pgError.code === "42P01" ||
-    pgError.code === "42703"
-  );
-}
-
-async function applyMigration(
-  client: Client,
-  migration: Migration,
-  options: { allowDuplicateConflicts?: boolean } = {}
-): Promise<void> {
-  await client.query("BEGIN");
-
-  try {
-    for (const statement of migration.sql) {
-      const trimmedStatement = statement.trim();
-      if (!trimmedStatement) {
-        continue;
-      }
-
-      if (options.allowDuplicateConflicts) {
-        await client.query("SAVEPOINT drizzle_stmt");
-
-        try {
-          await client.query(trimmedStatement);
-          await client.query("RELEASE SAVEPOINT drizzle_stmt");
-        } catch (error) {
-          await client.query("ROLLBACK TO SAVEPOINT drizzle_stmt");
-          await client.query("RELEASE SAVEPOINT drizzle_stmt");
-
-          if (isIgnorableDuplicateError(error)) {
-            continue;
-          }
-
-          throw error;
-        }
-
-        continue;
-      }
-
-      await client.query(trimmedStatement);
+  const pending: Planned[] = [];
+  migrations.forEach((migration, i) => {
+    if (!applied.has(migration.hash)) {
+      pending.push({
+        tag: journal[i].tag,
+        hash: migration.hash,
+        migration,
+        destructive: findDestructive(migration.sql),
+      });
     }
+  });
+  return { pending, total: migrations.length };
+}
 
-    await recordMigration(client, migration);
+async function withLock<T>(client: Client, fn: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    const r = await client.query<{ ok: boolean }>("SELECT pg_try_advisory_lock($1) AS ok", [LOCK_KEY]);
+    if (r.rows[0]?.ok) {
+      break;
+    }
+    if (Date.now() > deadline) {
+      const e = new Error("Another migration run holds the lock. Try again later.");
+      (e as Error & { exitCode?: number }).exitCode = 3;
+      throw e;
+    }
+    await new Promise((res) => setTimeout(res, 2000));
+  }
+  try {
+    return await fn();
+  } finally {
+    await client.query("SELECT pg_advisory_unlock($1)", [LOCK_KEY]);
+  }
+}
+
+async function applyOne(client: Client, p: Planned): Promise<void> {
+  await client.query("BEGIN");
+  try {
+    for (const statement of p.migration.sql) {
+      const trimmed = statement.trim();
+      if (trimmed) {
+        await client.query(trimmed);
+      }
+    }
+    await client.query(
+      `INSERT INTO "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}" ("hash", "created_at") VALUES ($1, $2)`,
+      [p.hash, p.migration.folderMillis]
+    );
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -254,64 +200,70 @@ async function applyMigration(
   }
 }
 
-export async function runMigrations(): Promise<void> {
-  const databaseUrl = loadDatabaseUrl();
-  if (!databaseUrl) {
-    throw new Error("DATABASE_URL is required for migration commands");
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const command = args.find((a) => !a.startsWith("--")) ?? "status";
+  const json = args.includes("--json");
+  if (command !== "status" && command !== "apply") {
+    fail(`Unknown command "${command}". Use "status" or "apply".`);
   }
 
-  const client = new Client({
-    connectionString: databaseUrl,
-    ssl: buildSslOptions(databaseUrl),
-  });
-
-  const migrations = readMigrationFiles({
-    migrationsFolder: getMigrationsFolder(),
-  });
-
+  const url = getDatabaseUrl();
+  const client = new Client({ connectionString: url, ssl: buildSslOptions(url) });
   await client.connect();
-
   try {
-    await ensureMigrationsTable(client);
-
-    const appliedMigrationHashes = await getAppliedMigrationHashes(client);
-    let lastMigration = await getLastMigration(client);
-    lastMigration = await maybeBaselineFirstMigration(
-      client,
-      migrations,
-      lastMigration,
-      appliedMigrationHashes
-    );
-
-    if (lastMigration) {
-      appliedMigrationHashes.add(lastMigration.hash);
+    if (command === "status") {
+      const applied = (await migrationsTableExists(client)) ? await getAppliedHashes(client) : new Set<string>();
+      const { pending, total } = plan(applied);
+      const destructive = pending.filter((p) => p.destructive.length > 0);
+      if (json) {
+        console.log(
+          JSON.stringify({
+            total,
+            recorded: applied.size,
+            pending: pending.map((p) => ({ tag: p.tag, destructive: p.destructive })),
+            destructive: destructive.length > 0,
+          })
+        );
+      } else {
+        console.log(`Migrations in repo: ${total}. Recorded in database: ${applied.size}.`);
+        if (pending.length === 0) {
+          console.log("No pending migrations.");
+        }
+        for (const p of pending) {
+          const flag = p.destructive.length ? `  <-- DESTRUCTIVE: ${p.destructive.join(", ")}` : "";
+          console.log(`  pending: ${p.tag}${flag}`);
+        }
+      }
+      return;
     }
 
-    for (const migration of migrations) {
-      if (appliedMigrationHashes.has(migration.hash)) {
-        continue;
+    await withLock(client, async () => {
+      await ensureMigrationsTable(client);
+      const { pending } = plan(await getAppliedHashes(client));
+      if (pending.length === 0) {
+        console.log("No pending migrations.");
+        return;
       }
-
-      if (lastMigration && Number(lastMigration.created_at ?? 0) >= migration.folderMillis) {
-        continue;
+      for (const p of pending) {
+        console.log(`Applying ${p.tag} ...`);
+        await applyOne(client, p);
+        console.log(`  applied ${p.tag}`);
       }
-
-      console.log(`Applying migration ${migration.hash.slice(0, 12)}...`);
-      await applyMigration(client, migration, {
-        allowDuplicateConflicts: true,
-      });
-      appliedMigrationHashes.add(migration.hash);
-      lastMigration = {
-        id: 0,
-        hash: migration.hash,
-        created_at: migration.folderMillis,
-      };
-    }
-
-    console.log("Migrations completed.");
+      console.log(`Done: ${pending.length} migration(s) applied.`);
+    });
   } finally {
     await client.end();
   }
 }
 
-await runMigrations();
+main().catch((error: unknown) => {
+  if (error instanceof RefusedError) {
+    console.error(`REFUSED: ${error.message}`);
+    process.exit(2);
+  }
+  const e = error as Error & { exitCode?: number; code?: string };
+  console.error(`MIGRATION FAILED${e.code ? ` (postgres ${e.code})` : ""}: ${e.message}`);
+  console.error("The failing migration was rolled back. Nothing after it was applied.");
+  process.exit(e.exitCode ?? 1);
+});
