@@ -1,0 +1,172 @@
+# .github/workflows/deploy.yml  (repo: Ikyomm/ikyomm-server - PUBLIC: never print secrets here)
+#
+# Every push to main:
+#   1. build the 6 service images + the migrator image on GitHub, push to GHCR
+#   2. server: list pending migrations (changes nothing)
+#   3. if any pending migration is DESTRUCTIVE (DROP/TRUNCATE/DELETE/UPDATE/RENAME/type change):
+#      pause until a reviewer approves in the "production-db" environment
+#   4. server: verified backup, then apply pending migrations (each in a transaction; stops on error)
+#   5. server: blue-green deploy auth -> company -> ecommerce -> kernel -> ommpods -> gateway
+#      (stops at the first failure; whatever is not switched keeps running the old version)
+name: Build and deploy backend (production)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: production-backend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.s.outputs.sha }}
+    steps:
+      - id: s
+        run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        name: [auth, company, ecommerce, kernel, ommpods, gateway, migrate]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/${{ matrix.name }}.Dockerfile
+          push: true
+          tags: ghcr.io/ikyomm/ikyomm-${{ matrix.name }}:${{ needs.meta.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  plan:
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      pending: ${{ steps.status.outputs.pending }}
+      destructive: ${{ steps.status.outputs.destructive }}
+    steps:
+      - name: SSH setup
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Pending migrations
+        id: status
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          out=$(printf '%s\n' "$TOKEN" | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+                  "deployer@$HOST" "migrate-status $SHA")
+          json=$(printf '%s\n' "$out" | grep '^{' | tail -1)
+          [ -n "$json" ] || { echo "no status from server"; printf '%s\n' "$out"; exit 1; }
+          echo "$json" | jq .
+          echo "pending=$(echo "$json" | jq '.pending | length')" >> "$GITHUB_OUTPUT"
+          echo "destructive=$(echo "$json" | jq -r '.destructive')" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Pending migrations: $(echo "$json" | jq '.pending | length')"
+            echo "$json" | jq -r '.pending[] | "- \(.tag)\(if (.destructive|length)>0 then "  **DESTRUCTIVE: \(.destructive|join(", "))**" else "" end)"'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  approve-destructive:
+    needs: plan
+    if: needs.plan.outputs.destructive == 'true'
+    runs-on: ubuntu-latest
+    environment: production-db      # requires a reviewer's approval before this job runs
+    steps:
+      - run: echo "Destructive migration approved by a reviewer."
+
+  migrate:
+    needs: [meta, plan, approve-destructive]
+    if: >-
+      always() && needs.plan.result == 'success' &&
+      (needs.approve-destructive.result == 'success' || needs.approve-destructive.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Apply migrations (backup first)
+        if: needs.plan.outputs.pending != '0'
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "$TOKEN" | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            "deployer@$HOST" "migrate $SHA"
+      - name: Nothing to migrate
+        if: needs.plan.outputs.pending == '0'
+        run: echo "No pending migrations."
+
+  deploy:
+    needs: [meta, migrate]
+    if: always() && needs.migrate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Deploy services one by one
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          for svc in auth company ecommerce kernel ommpods gateway; do
+            echo "::group::deploy $svc"
+            printf '%s\n' "$TOKEN" | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              "deployer@$HOST" "deploy $svc $SHA"
+            echo "::endgroup::"
+          done
+      - name: Check the live API
+        run: |
+          for _ in 1 2 3; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' https://server.ikyomm.com/health)
+            echo "server.ikyomm.com/health -> $code"; [ "$code" = 200 ] && exit 0; sleep 5
+          done
+          exit 1
