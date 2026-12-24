@@ -138,10 +138,11 @@ type OrganizationResolution = {
 type AuthSessionFetchOutcome =
   | { type: "success"; payload: BetterAuthSessionPayload }
   | { type: "unauthorized" }
+  | { type: "rate-limited"; retryAfter: string }
   | { type: "unavailable" };
 
 type AuthContextResolutionOutcome =
-  | { unavailable: true }
+  | { unavailable: true; rateLimitRetryAfter?: string }
   | { unavailable: false; context: SerializableAuthContext };
 
 const DEFAULT_SESSION_ENDPOINT_PATH = "/api/auth/get-session";
@@ -151,6 +152,7 @@ const DEFAULT_RETRY_DELAY_MS = 100;
 const DEFAULT_UNAVAILABLE_FAIL_CACHE_TTL_MS = 1_500;
 const DEFAULT_UNAVAILABLE_FAILURE_THRESHOLD = 5;
 const DEFAULT_RETRYABLE_STATUS_CODES = [408, 425, 429, 500, 502, 503, 504] as const;
+const DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS = "5";
 const DEFAULT_SKIP_PATHS = ["/health", "/favicon.ico", "/favicon.png"];
 const DEFAULT_CACHE_TTL_MS = 10_000;
 const DEFAULT_CACHE_MAX_ENTRIES = 2_000;
@@ -384,6 +386,18 @@ function authServiceUnavailableResponse(c: Context) {
       success: false,
       error: "Service Unavailable",
       message: "Unable to verify session at this time",
+    },
+    503
+  );
+}
+
+function authServiceBusyResponse(c: Context, retryAfter: string) {
+  c.header("Retry-After", retryAfter);
+  return c.json(
+    {
+      success: false,
+      error: "Service Unavailable",
+      message: "Service busy, please retry",
     },
     503
   );
@@ -740,6 +754,17 @@ async function fetchAuthSessionPayloadWithRetry(options: {
           continue;
         }
 
+        if (response.status === 429) {
+          return {
+            type: "rate-limited",
+            // Better Auth sends X-Retry-After instead of the standard header.
+            retryAfter:
+              response.headers.get("retry-after") ||
+              response.headers.get("x-retry-after") ||
+              DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
+          };
+        }
+
         return { type: "unavailable" };
       }
 
@@ -877,6 +902,10 @@ async function resolveFreshAuthContext(options: {
     retryDelayMs: options.retryDelayMs,
     retryOnStatuses: options.retryOnStatuses,
   });
+
+  if (authSessionOutcome.type === "rate-limited") {
+    return { unavailable: true, rateLimitRetryAfter: authSessionOutcome.retryAfter };
+  }
 
   if (authSessionOutcome.type === "unavailable") {
     return { unavailable: true };
@@ -1283,6 +1312,11 @@ export function createBetterAuthSessionMiddleware(
       : await resolveFreshAuthContext(authContextResolutionOptions);
 
     if (authContextResolution.unavailable) {
+      // Also for optional auth: continuing as a guest would make handlers answer 401.
+      if (authContextResolution.rateLimitRetryAfter) {
+        return authServiceBusyResponse(c, authContextResolution.rateLimitRetryAfter);
+      }
+
       markAuthUpstreamUnavailable({
         sessionEndpointUrl,
         unavailableFailCacheTtlMs,
