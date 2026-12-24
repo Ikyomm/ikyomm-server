@@ -9,7 +9,11 @@ import {
 } from "@ikyomm/utils";
 import { openApiInfo } from "@/config/openapi";
 import { env } from "@/config/env";
-import { EMERGENCY_UNLOCK_PATHS, emergencyUnlockRateLimit } from "@/emergency-unlock";
+import {
+  EMERGENCY_UNLOCK_PATHS,
+  emergencyUnlockIpRateLimit,
+  emergencyUnlockRateLimit,
+} from "@/emergency-unlock";
 import { logger } from "@/lib/logger";
 import { logGatewayProxyRoutes, registerGatewayRoutes } from "@/routes";
 import { registerGatewaySocketProxy } from "@/socket-proxy";
@@ -22,7 +26,7 @@ applyAppSecurity(app, {
 app.use("*", createHonoRequestLogger(logger));
 for (const path of EMERGENCY_UNLOCK_PATHS) {
   // "/*" also matches the bare path, so everything the global limiter skips is limited here.
-  app.use(`${path}/*`, emergencyUnlockRateLimit);
+  app.use(`${path}/*`, emergencyUnlockIpRateLimit, emergencyUnlockRateLimit);
 }
 registerGatewayRoutes(app);
 

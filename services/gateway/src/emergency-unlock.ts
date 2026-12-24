@@ -17,6 +17,16 @@ async function getEmergencyUnlockTarget(c: Context) {
   return typeof id === "string" ? id.trim().slice(0, 64) : "unknown";
 }
 
+// Caps one IP cycling through many pod ids, which the per-pod limit cannot see.
+export const emergencyUnlockIpRateLimit = createRateLimit({
+  profile: "transactional",
+  keyPrefix: "emergency-unlock-ip",
+  maxRequests: 30,
+  windowMs: 60_000,
+  message: "Too many emergency unlock requests. Please retry shortly.",
+  keyScope: "client",
+});
+
 export const emergencyUnlockRateLimit = createRateLimit({
   profile: "transactional",
   keyPrefix: "emergency-unlock",
