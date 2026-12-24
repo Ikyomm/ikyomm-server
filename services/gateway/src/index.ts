@@ -9,6 +9,11 @@ import {
 } from "@ikyomm/utils";
 import { openApiInfo } from "@/config/openapi";
 import { env } from "@/config/env";
+import {
+  EMERGENCY_UNLOCK_PATHS,
+  emergencyUnlockIpRateLimit,
+  emergencyUnlockRateLimit,
+} from "@/emergency-unlock";
 import { logger } from "@/lib/logger";
 import { logGatewayProxyRoutes, registerGatewayRoutes } from "@/routes";
 import { registerGatewaySocketProxy } from "@/socket-proxy";
@@ -16,9 +21,13 @@ import { registerGatewaySocketProxy } from "@/socket-proxy";
 const app = new OpenAPIHono();
 applyAppSecurity(app, {
   corsOrigins: env.CORS_ALLOWED_ORIGINS,
-  globalRateLimitSkipPaths: ["/api/ommpods/polling"],
+  globalRateLimitSkipPaths: ["/api/ommpods/polling", ...EMERGENCY_UNLOCK_PATHS],
 });
 app.use("*", createHonoRequestLogger(logger));
+for (const path of EMERGENCY_UNLOCK_PATHS) {
+  // "/*" also matches the bare path, so everything the global limiter skips is limited here.
+  app.use(`${path}/*`, emergencyUnlockIpRateLimit, emergencyUnlockRateLimit);
+}
 registerGatewayRoutes(app);
 
 app.notFound(createNotFoundHandler());

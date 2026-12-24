@@ -20,9 +20,12 @@ export interface CreateRateLimitOptions {
   maxRequests?: number;
   windowMs?: number;
   message?: string;
+  /** Path prefixes; a ":param" segment matches any value. */
   skipPaths?: string[];
   skipMethods?: string[];
   keyScope?: RateLimitKeyScope;
+  /** Extra key part appended to the client key, e.g. a resource id. */
+  keySuffix?: (c: Context) => string | Promise<string>;
 }
 
 const DEFAULT_RATE_LIMIT_SKIP_METHODS = ["OPTIONS"];
@@ -120,6 +123,15 @@ function normalizeSkipPath(path: string) {
   return normalizedPath.replace(/\/+$/, "");
 }
 
+function matchesSkipPath(path: string, skipPath: string) {
+  const segments = path.split("/");
+  return skipPath
+    .split("/")
+    .every((segment, index) =>
+      segment.startsWith(":") ? Boolean(segments[index]) : segment === segments[index]
+    );
+}
+
 function createSkipPathMatcher(skipPaths: string[]) {
   const normalizedSkipPaths = skipPaths.map(normalizeSkipPath).filter((path) => path.length > 0);
 
@@ -136,7 +148,7 @@ function createSkipPathMatcher(skipPaths: string[]) {
         continue;
       }
 
-      if (path === skipPath || path.startsWith(`${skipPath}/`)) {
+      if (matchesSkipPath(path, skipPath)) {
         return true;
       }
     }
@@ -201,13 +213,17 @@ export function createRateLimit(options: CreateRateLimitOptions): MiddlewareHand
   );
   const shouldSkipPathRequest = createSkipPathMatcher(options.skipPaths ?? []);
   const keyScope = options.keyScope ?? resolveDefaultKeyScope(options.profile);
+  const { keySuffix } = options;
 
   return rateLimiter({
     windowMs,
     limit: maxRequests,
     standardHeaders: "draft-6",
     store: getRateLimiterStore(keyPrefix),
-    keyGenerator: (c) => buildRateLimitKey(c, keyScope),
+    keyGenerator: async (c) => {
+      const key = buildRateLimitKey(c, keyScope);
+      return keySuffix ? `${key}:${await keySuffix(c)}` : key;
+    },
     skip: (c) => shouldSkipMethod(c.req.method, skipMethods) || shouldSkipPathRequest(c.req.path),
     message: {
       success: false,

@@ -33,14 +33,21 @@ function startPodTick(podId: string) {
   }
 
   const interval = setInterval(async () => {
-    if (getPodSocketSubscriberCount(podId) === 0) {
-      clearInterval(interval);
-      podTickIntervals.delete(podId);
-      return;
-    }
+    try {
+      if (getPodSocketSubscriberCount(podId) === 0) {
+        clearInterval(interval);
+        podTickIntervals.delete(podId);
+        return;
+      }
 
-    const data = await buildPodSocketState(podId);
-    broadcastPodSocketState(podId, data);
+      const data = await buildPodSocketState(podId);
+      broadcastPodSocketState(podId, data);
+    } catch (error) {
+      logger.error("ommpods socket tick failed", {
+        podId,
+        error,
+      });
+    }
   }, 1000);
 
   podTickIntervals.set(podId, interval);

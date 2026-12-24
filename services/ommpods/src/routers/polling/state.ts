@@ -317,10 +317,8 @@ export async function readPollingDataFromRedis(podId: string): Promise<PollingRe
     }
 
     const data = materializePollingState(state);
-    await writePollingStateToRedis({
-      ...state,
-      storedAt: Date.now(),
-    });
+    // Only extend the TTL: writing the value back could overwrite a newer mood/music update.
+    await redis.expire(getPollingRedisKey(podId), getPollingStateTtlSeconds(state));
 
     return data;
   } catch (error) {
