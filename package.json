@@ -88,6 +88,7 @@
     "music:sync": "pnpm --filter @ikyomm/database music:sync",
     "db:generate": "pnpm --filter @ikyomm/database db:generate",
     "db:migrate": "pnpm --filter @ikyomm/database db:migrate",
+    "db:status": "pnpm --filter @ikyomm/database db:status",
     "db:push": "pnpm --filter @ikyomm/database db:push",
     "db:studio": "pnpm --filter @ikyomm/database db:studio"
   },
